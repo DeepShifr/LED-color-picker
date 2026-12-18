@@ -47,10 +47,9 @@ except Exception as e:
 
 CHARACTERISTIC_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
 
-CONFIG_DIR = os.path.abspath("./config/DeepShifr/LED")
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "DeepShifr", "LED")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "device.json")
 PASS_FILE = os.path.join(CONFIG_DIR, "config.txt")
-DEFAULT_LED_MAC = "BE:27:9D:00:6E:40"
 PKEXEC_MARKER = "__PKEXEC__"
 
 
@@ -59,11 +58,11 @@ def load_device_config():
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         return {
-            "mac": data.get("mac") or DEFAULT_LED_MAC,
+            "mac": data.get("mac") or "",
             "name": data.get("name") or "",
         }
     except Exception:
-        return {"mac": DEFAULT_LED_MAC, "name": ""}
+        return {"mac": "", "name": ""}
 
 
 def save_device_config(mac, name=""):
@@ -275,11 +274,14 @@ class BLEWorker(QObject):
     async def _find_device(self):
         mac = self.get_mac()
         name = self.get_name()
+        if not mac and not name:
+            return None
         device = None
-        try:
-            device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
-        except Exception:
-            device = None
+        if mac:
+            try:
+                device = await BleakScanner.find_device_by_address(mac, timeout=10.0)
+            except Exception:
+                device = None
         if device is None and name:
             try:
                 device = await BleakScanner.find_device_by_name(name, timeout=10.0)
@@ -290,7 +292,8 @@ class BLEWorker(QObject):
     async def _try_connect(self):
         device = await self._find_device()
         if not device:
-            self.status.emit(f"Device not found: {self.get_mac()}")
+            if self.get_mac() or self.get_name():
+                self.status.emit(f"Device not found: {self.get_mac() or self.get_name()}")
             return
 
         try:
@@ -480,8 +483,13 @@ class DeviceDialog(QDialog):
         self.list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list, stretch=1)
 
-        self.lbl_cur = QLabel(f"Current: {ble.get_mac()}"
-                              + (f" ({ble.get_name()})" if ble.get_name() else ""))
+        cur = ble.get_mac()
+        cur_name = ble.get_name()
+        if cur:
+            txt = f"Current: {cur}" + (f" ({cur_name})" if cur_name else "")
+        else:
+            txt = "Current: not set"
+        self.lbl_cur = QLabel(txt)
         self.lbl_cur.setStyleSheet("color:#888; font-size:12px;")
         layout.addWidget(self.lbl_cur)
 
@@ -525,6 +533,32 @@ class DeviceDialog(QDialog):
         item.setSizeHint(QSize(0, 56))
         self.list.addItem(item)
         self.list.setItemWidget(item, DeviceRow(name, mac, rssi))
+        self._resort()
+
+    def _resort(self):
+        cur = self.list.currentItem()
+        selected_mac = cur.data(Qt.ItemDataRole.UserRole) if cur else None
+        items = []
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            mac = it.data(Qt.ItemDataRole.UserRole)
+            name = it.data(Qt.ItemDataRole.UserRole + 1) or ""
+            rssi = it.data(Qt.ItemDataRole.UserRole + 2)
+            if rssi is None:
+                rssi = -999
+            items.append((rssi, mac, name, it))
+        items.sort(key=lambda x: x[0], reverse=True)
+        self.list.clear()
+        for rssi, mac, name, it in items:
+            new_it = QListWidgetItem()
+            new_it.setData(Qt.ItemDataRole.UserRole, mac)
+            new_it.setData(Qt.ItemDataRole.UserRole + 1, name)
+            new_it.setData(Qt.ItemDataRole.UserRole + 2, rssi)
+            new_it.setSizeHint(QSize(0, 56))
+            self.list.addItem(new_it)
+            self.list.setItemWidget(new_it, DeviceRow(name, mac, rssi))
+            if mac == selected_mac:
+                self.list.setCurrentItem(new_it)
 
     def _on_finished(self):
         if self._closed:
@@ -1068,8 +1102,10 @@ class PickerWindow(QWidget):
     def _update_device_label(self):
         mac = self.ble.get_mac()
         name = self.ble.get_name()
-        if name:
-            self.lbl_device.setText(f"BLE: {name}  ({mac})")
+        if not mac and not name:
+            self.lbl_device.setText("BLE: not set")
+        elif name:
+            self.lbl_device.setText(f"BLE: {name}  ({mac})" if mac else f"BLE: {name}")
         else:
             self.lbl_device.setText(f"BLE: {mac}")
 
@@ -1151,13 +1187,6 @@ class PickerWindow(QWidget):
     def closeEvent(self, event):
         event.ignore()
         self.hide()
-        if self.tray_icon:
-            self.tray_icon.showMessage(
-                "LED Color Picker",
-                "Minimized to tray. Click the icon to open.",
-                QSystemTrayIcon.MessageIcon.Information,
-                1500,
-            )
 
 
 def make_tray_icon_pixmap():
