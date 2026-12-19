@@ -2,10 +2,160 @@ import sys
 import os
 import json
 import math
+import time
 import asyncio
 import threading
 import subprocess
 import shutil
+
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "DeepShifr", "LED")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+VENV_DIR = os.path.join(CONFIG_DIR, "venv")
+VENV_PYTHON = os.path.join(VENV_DIR, "bin", "python")
+SELF_COPY = os.path.join(CONFIG_DIR, "main.py")
+SYSTEMD_USER_DIR = os.path.join(os.path.expanduser("~"), ".config", "systemd", "user")
+SERVICE_NAME = "deepshifr-led.service"
+SERVICE_FILE = os.path.join(SYSTEMD_USER_DIR, SERVICE_NAME)
+REQUIRED_PKGS = ["PyQt6", "bleak", "sounddevice", "numpy"]
+
+
+def cprint(msg):
+    print(msg, flush=True)
+
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return True, None
+    except Exception as e:
+        return False, str(e)
+
+
+def pyqt6_available():
+    try:
+        import PyQt6
+        return True
+    except Exception:
+        return False
+
+
+def is_installed():
+    cfg = load_config()
+    return (
+        cfg.get("installed") is True
+        and os.path.exists(VENV_PYTHON)
+        and os.path.exists(SELF_COPY)
+    )
+
+
+def create_venv_and_install(verbose=True):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    if not os.path.exists(VENV_PYTHON):
+        rc = subprocess.run(
+            [sys.executable, "-m", "venv", VENV_DIR],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ).returncode
+        if rc != 0:
+            return False, "venv creation failed"
+
+    subprocess.run(
+        [VENV_PYTHON, "-m", "pip", "install", "--upgrade", "pip"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+
+    for pkg in REQUIRED_PKGS:
+        rc = subprocess.run(
+            [VENV_PYTHON, "-m", "pip", "install", pkg],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        ).returncode
+        if rc != 0:
+            return False, f"Failed to install {pkg}"
+
+    try:
+        shutil.copy2(os.path.abspath(__file__), SELF_COPY)
+    except Exception as e:
+        return False, f"copy main.py: {e}"
+
+    os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
+    unit = f"""[Unit]
+Description=DeepShifr LED Color Picker
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart={VENV_PYTHON} {SELF_COPY}
+Restart=on-failure
+RestartSec=3
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=DEEPSHIFR_FROM_SYSTEMD=1
+
+[Install]
+WantedBy=default.target
+"""
+    with open(SERVICE_FILE, "w", encoding="utf-8") as f:
+        f.write(unit)
+
+    subprocess.run(
+        ["systemctl", "--user", "daemon-reload"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    subprocess.run(
+        ["systemctl", "--user", "enable", SERVICE_NAME],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+
+    cfg = load_config()
+    cfg["installed"] = True
+    save_config(cfg)
+    return True, None
+
+
+def launch_via_systemd():
+    subprocess.run(
+        ["systemctl", "--user", "daemon-reload"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    rc = subprocess.run(
+        ["systemctl", "--user", "restart", SERVICE_NAME],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ).returncode
+    return rc == 0
+
+
+def ensure_installed_and_reexec():
+    in_venv = os.path.abspath(sys.executable) == os.path.abspath(VENV_PYTHON)
+
+    if in_venv and is_installed():
+        return True
+
+    if not pyqt6_available():
+        ok, err = create_venv_and_install(verbose=True)
+        if not ok:
+            cprint(f"Bootstrap failed: {err}")
+            return False
+        return False
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+
+    ok, err = create_venv_and_install(verbose=False)
+    if not ok:
+        QMessageBox.critical(None, "Installation failed", err)
+        return False
+    return False
+
 
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QSlider,
@@ -19,183 +169,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtCore import Qt, QPointF, QRectF, pyqtSignal, QObject, QTimer, QSize
 
-from bleak import BleakScanner, BleakClient
-
-_SD_OK = False
-_SD_ERR = None
-try:
-    import sounddevice as sd
-    import numpy as np
-    try:
-        sd.query_devices()
-        _SD_OK = True
-    except Exception as e:
-        _SD_ERR = f"PortAudio not working: {e}"
-except OSError as e:
-    _SD_ERR = (
-        f"System library PortAudio not found: {e}\n"
-        "Install: sudo apt install libportaudio2 portaudio19-dev"
-    )
-except ImportError as e:
-    _SD_ERR = (
-        f"Python module sounddevice or numpy not installed: {e}\n"
-        "Install: pip install sounddevice numpy"
-    )
-except Exception as e:
-    _SD_ERR = f"Unknown error while importing audio: {e}"
-
 
 CHARACTERISTIC_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
-
-CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "DeepShifr", "LED")
-CONFIG_FILE = os.path.join(CONFIG_DIR, "device.json")
-PASS_FILE = os.path.join(CONFIG_DIR, "config.txt")
-PKEXEC_MARKER = "__PKEXEC__"
-
-
-def load_device_config():
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return {
-            "mac": data.get("mac") or "",
-            "name": data.get("name") or "",
-        }
-    except Exception:
-        return {"mac": "", "name": ""}
-
-
-def save_device_config(mac, name=""):
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"mac": mac, "name": name}, f, ensure_ascii=False, indent=2)
-        return True, None
-    except Exception as e:
-        return False, str(e)
-
-
-def load_saved_password():
-    try:
-        with open(PASS_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except Exception:
-        return None
-
-
-def save_password(pw):
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(PASS_FILE, "w", encoding="utf-8") as f:
-            f.write(pw)
-        os.chmod(PASS_FILE, 0o600)
-        return True, None
-    except Exception as e:
-        return False, str(e)
-
-
-def sudo_run(args, password, capture=False):
-    try:
-        proc = subprocess.run(
-            ["sudo", "-S", "-p", ""] + args,
-            input=(password + "\n").encode(),
-            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if capture:
-            return proc.returncode, proc.stdout.decode(errors="replace"), \
-                   proc.stderr.decode(errors="replace")
-        return proc.returncode, "", proc.stderr.decode(errors="replace")
-    except Exception as e:
-        return 1, "", str(e)
-
-
-def verify_sudo_password(password):
-    rc, _, _ = sudo_run(["-k", "true"], password)
-    return rc == 0
-
-
-def ensure_config_dir(password=None):
-    if os.path.isdir(CONFIG_DIR) and os.access(CONFIG_DIR, os.W_OK):
-        return True, None
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        if os.access(CONFIG_DIR, os.W_OK):
-            return True, None
-    except Exception:
-        pass
-
-    if password is None:
-        password = load_saved_password()
-    if not password or password == PKEXEC_MARKER:
-        return False, "No sudo password"
-
-    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
-    rc, out, err = sudo_run(["mkdir", "-p", CONFIG_DIR], password)
-    if rc != 0:
-        return False, f"mkdir: {err.strip() or out.strip()}"
-
-    if user:
-        sudo_run(["chown", "-R", f"{user}:{user}", CONFIG_DIR], password)
-
-    if os.access(CONFIG_DIR, os.W_OK):
-        return True, None
-    return False, "Directory created but not writable"
-
-
-def pkexec_available():
-    return shutil.which("pkexec") is not None
-
-
-def pkexec_run(shell_cmd):
-    try:
-        proc = subprocess.run(
-            ["pkexec", "sh", "-c", shell_cmd],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        return proc.returncode == 0, proc.stderr.decode(errors="replace")
-    except Exception as e:
-        return False, str(e)
-
-
-def ask_password_dialog(parent=None):
-    dlg = QDialog(parent)
-    dlg.setWindowTitle("sudo")
-    dlg.setStyleSheet("background-color:#202020; color:#eee;")
-    dlg.setFixedWidth(380)
-
-    lay = QVBoxLayout(dlg)
-    lay.setContentsMargins(16, 16, 16, 16)
-    lay.setSpacing(10)
-
-    lbl = QLabel("Enter sudo password")
-    lbl.setStyleSheet("color:#ccc; font-size:13px;")
-    lay.addWidget(lbl)
-
-    edit = QLineEdit()
-    edit.setEchoMode(QLineEdit.EchoMode.Password)
-    edit.setStyleSheet(
-        "QLineEdit { background:#1a1a1a; color:#eee; border:1px solid #333; "
-        "border-radius:6px; padding:8px; font-size:14px; }"
-    )
-    lay.addWidget(edit)
-
-    btns = QDialogButtonBox(
-        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-    )
-    btns.button(QDialogButtonBox.StandardButton.Ok).setText("Enter")
-    btns.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancel")
-    btns.accepted.connect(dlg.accept)
-    btns.rejected.connect(dlg.reject)
-    lay.addWidget(btns)
-
-    edit.setFocus()
-    if dlg.exec() == QDialog.DialogCode.Accepted:
-        return edit.text()
-    return None
 
 
 def _cmd_on():
@@ -226,10 +201,9 @@ class BLEWorker(QObject):
         self._thread = None
         self._client = None
         self._queue = None
-
-        cfg = load_device_config()
-        self._mac = cfg["mac"]
-        self._name = cfg["name"]
+        cfg = load_config()
+        self._mac = cfg.get("mac", "")
+        self._name = cfg.get("name", "")
         self._mac_lock = threading.Lock()
 
     def get_mac(self):
@@ -244,6 +218,10 @@ class BLEWorker(QObject):
         with self._mac_lock:
             self._mac = mac
             self._name = name
+        cfg = load_config()
+        cfg["mac"] = mac
+        cfg["name"] = name
+        save_config(cfg)
         self.deviceChanged.emit(mac, name)
         if self._loop is not None and self._client is not None:
             try:
@@ -272,6 +250,7 @@ class BLEWorker(QObject):
             await asyncio.sleep(5.0)
 
     async def _find_device(self):
+        from bleak import BleakScanner
         mac = self.get_mac()
         name = self.get_name()
         if not mac and not name:
@@ -290,6 +269,7 @@ class BLEWorker(QObject):
         return device
 
     async def _try_connect(self):
+        from bleak import BleakClient
         device = await self._find_device()
         if not device:
             if self.get_mac() or self.get_name():
@@ -301,11 +281,9 @@ class BLEWorker(QObject):
                 self._client = client
                 self.connected.emit(True)
                 self.status.emit(f"Connected: {device.name or self.get_mac()}")
-
                 await client.write_gatt_char(
                     CHARACTERISTIC_UUID, bytes(_cmd_on())
                 )
-
                 while client.is_connected:
                     if self.get_mac() != getattr(device, "address", self.get_mac()):
                         break
@@ -373,6 +351,7 @@ class DeviceScanner(QObject):
             self.finished.emit()
 
     async def _scan(self, timeout):
+        from bleak import BleakScanner
         try:
             seen = {}
 
@@ -434,11 +413,9 @@ class DeviceRow(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(8)
-
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(2)
-
         display = name if name else "(no name)"
         lbl_name = QLabel(display)
         lbl_name.setStyleSheet("color: #eee; font-size: 14px; font-weight: 600;")
@@ -446,32 +423,26 @@ class DeviceRow(QWidget):
         lbl_mac.setStyleSheet("color: #888; font-size: 11px;")
         left.addWidget(lbl_name)
         left.addWidget(lbl_mac)
-
         lay.addLayout(left, stretch=1)
-
         bars = SignalBars(rssi_bars(rssi))
         lay.addWidget(bars, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
 
 class DeviceDialog(QDialog):
-    def __init__(self, parent, ble: BLEWorker):
+    def __init__(self, parent, ble):
         super().__init__(parent)
         self.ble = ble
         self.setWindowTitle("Select Bluetooth device")
         self.setStyleSheet("background-color: #202020; color: #eee;")
         self.resize(520, 520)
-
         self._items = {}
         self._closed = False
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
-
         self.lbl_scan = QLabel("Scanning...")
         self.lbl_scan.setStyleSheet("color: #ffaa00; font-size: 13px;")
         layout.addWidget(self.lbl_scan)
-
         self.list = QListWidget()
         self.list.setStyleSheet(
             "QListWidget { background:#1a1a1a; border:1px solid #333; "
@@ -482,7 +453,6 @@ class DeviceDialog(QDialog):
         )
         self.list.itemClicked.connect(self._on_item_clicked)
         layout.addWidget(self.list, stretch=1)
-
         cur = ble.get_mac()
         cur_name = ble.get_name()
         if cur:
@@ -492,7 +462,6 @@ class DeviceDialog(QDialog):
         self.lbl_cur = QLabel(txt)
         self.lbl_cur.setStyleSheet("color:#888; font-size:12px;")
         layout.addWidget(self.lbl_cur)
-
         btns = QHBoxLayout()
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.setStyleSheet(
@@ -504,17 +473,14 @@ class DeviceDialog(QDialog):
         btns.addStretch(1)
         btns.addWidget(self.btn_cancel)
         layout.addLayout(btns)
-
         self.scanner = DeviceScanner()
         self.scanner.found.connect(self._on_found)
         self.scanner.finished.connect(self._on_finished)
         self.scanner.error.connect(self._on_error)
-
         self._restart_timer = QTimer(self)
         self._restart_timer.setSingleShot(True)
         self._restart_timer.setInterval(1500)
         self._restart_timer.timeout.connect(self._start_scan)
-
         self._start_scan()
 
     def _start_scan(self):
@@ -530,6 +496,7 @@ class DeviceDialog(QDialog):
         item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, mac)
         item.setData(Qt.ItemDataRole.UserRole + 1, name)
+        item.setData(Qt.ItemDataRole.UserRole + 2, rssi)
         item.setSizeHint(QSize(0, 56))
         self.list.addItem(item)
         self.list.setItemWidget(item, DeviceRow(name, mac, rssi))
@@ -577,11 +544,6 @@ class DeviceDialog(QDialog):
         name = item.data(Qt.ItemDataRole.UserRole + 1) or ""
         if not mac:
             return
-        ok, err = save_device_config(mac, name)
-        if not ok:
-            QMessageBox.warning(self, "Error",
-                                f"Failed to save config:\n{err}")
-            return
         self.ble.set_device(mac, name)
         self.accept()
 
@@ -590,79 +552,6 @@ class DeviceDialog(QDialog):
         self._restart_timer.stop()
         self.scanner.stop()
         super().closeEvent(event)
-
-
-class MicLevelWorker(QObject):
-    levelChanged = pyqtSignal(float)
-
-    def __init__(self, samplerate=44100, blocksize=1024):
-        super().__init__()
-        self._samplerate = samplerate
-        self._blocksize = blocksize
-        self._running = False
-        self._thread = None
-        self._smooth = 0.0
-        self._noise_floor = 0.005
-        self._gain = 60.0
-
-    @staticmethod
-    def available():
-        return _SD_OK
-
-    @staticmethod
-    def error_message():
-        return _SD_ERR
-
-    def start(self):
-        if not _SD_OK or self._running:
-            return
-        self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._running = False
-
-    def _run(self):
-        try:
-            def callback(indata, frames, time_info, status):
-                if not self._running:
-                    return
-                if indata.ndim > 1:
-                    mono = indata.mean(axis=1)
-                else:
-                    mono = indata
-                rms = float(np.sqrt(np.mean(mono * mono)))
-
-                if rms < self._noise_floor:
-                    self._noise_floor = 0.95 * self._noise_floor + 0.05 * rms
-                else:
-                    self._noise_floor = 0.999 * self._noise_floor + 0.001 * rms
-
-                x = (rms - self._noise_floor) * self._gain
-                if x < 0.0:
-                    x = 0.0
-                if x > 1.0:
-                    x = 1.0
-
-                if x > self._smooth:
-                    self._smooth = 0.6 * self._smooth + 0.4 * x
-                else:
-                    self._smooth = 0.85 * self._smooth + 0.15 * x
-
-                self.levelChanged.emit(self._smooth)
-
-            with sd.InputStream(
-                channels=1,
-                samplerate=self._samplerate,
-                blocksize=self._blocksize,
-                callback=callback,
-            ):
-                while self._running:
-                    sd.sleep(50)
-        except Exception as e:
-            print(f"[MicLevelWorker] Audio stream error: {e}")
-            self._running = False
 
 
 def icon_wheel(size=48):
@@ -701,23 +590,6 @@ def icon_grid(size=48):
         p.setBrush(colors[i])
         p.setPen(Qt.PenStyle.NoPen)
         p.drawRoundedRect(QRectF(x, y, cell, cell), 3, 3)
-    p.end()
-    return QIcon(pm)
-
-
-def icon_mic(size=48):
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(QColor(230, 230, 230), 3)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    p.setPen(pen)
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawRoundedRect(QRectF(size * 0.40, size * 0.12, size * 0.20, size * 0.42), 8, 8)
-    p.drawArc(QRectF(size * 0.28, size * 0.30, size * 0.44, size * 0.42), 180 * 16, 180 * 16)
-    p.drawLine(QPointF(size * 0.5, size * 0.72), QPointF(size * 0.5, size * 0.86))
-    p.drawLine(QPointF(size * 0.36, size * 0.86), QPointF(size * 0.64, size * 0.86))
     p.end()
     return QIcon(pm)
 
@@ -835,7 +707,6 @@ class ColorWheel(QWidget):
         outer = min(self.width(), self.height()) / 2 - 20
         inner = outer * 0.75
         mid_r = (outer + inner) / 2
-
         self._ensure_wheel_image()
         if self._wheel_img is not None:
             img_size = self._wheel_img_size
@@ -846,12 +717,10 @@ class ColorWheel(QWidget):
             p.scale(scale, scale)
             p.drawImage(QPointF(-img_size / 2, -img_size / 2), self._wheel_img)
             p.restore()
-
         color = QColor(*self.rgb)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(color)
         p.drawEllipse(QPointF(cx, cy), inner * 0.55, inner * 0.55)
-
         p.setPen(QColor(0, 0, 0) if sum(self.rgb) > 380 else QColor(255, 255, 255))
         font = QFont()
         font.setPointSize(max(8, int(inner * 0.13)))
@@ -860,11 +729,9 @@ class ColorWheel(QWidget):
         text = f"{self.rgb[0]}, {self.rgb[1]}, {self.rgb[2]}"
         p.drawText(QRectF(cx - inner, cy - 30, inner * 2, 60),
                    Qt.AlignmentFlag.AlignCenter, text)
-
         ang = math.radians(self.hue)
         px = cx + mid_r * math.sin(ang)
         py = cy - mid_r * math.cos(ang)
-
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(0, 0, 0), 3))
         p.drawEllipse(QPointF(px, py), 12, 12)
@@ -941,17 +808,72 @@ class BrightnessSlider(QSlider):
         p.drawEllipse(QPointF(hx, self.height() / 2), 9, 9)
 
 
+class PowerButton(QPushButton):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._connected = False
+        self._on = False
+        self.setText("OFF")
+        self.setFixedSize(92, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_style()
+        self.clicked.connect(self._toggle)
+
+    def set_connected(self, ok):
+        self._connected = ok
+        if not ok:
+            self._on = False
+        self._update_style()
+
+    def set_on(self, on):
+        self._on = on
+        self._update_style()
+
+    def _toggle(self):
+        if not self._connected:
+            return
+        self._on = not self._on
+        self._update_style()
+        if self._on:
+            self.parent().ble.send_on()
+        else:
+            self.parent().ble.send_off()
+
+    def _update_style(self):
+        if not self._connected:
+            self.setText("OFF")
+            self.setStyleSheet(
+                "QPushButton { background:#3a3a3a; color:#777; "
+                "border:1px solid #444; border-radius:8px; "
+                "font-size:13px; font-weight:bold; }"
+            )
+        elif self._on:
+            self.setText("ON")
+            self.setStyleSheet(
+                "QPushButton { background:#2d5a2d; color:#9f9; "
+                "border:1px solid #44dd44; border-radius:8px; "
+                "font-size:13px; font-weight:bold; }"
+                "QPushButton:hover { background:#3a6a3a; }"
+            )
+        else:
+            self.setText("OFF")
+            self.setStyleSheet(
+                "QPushButton { background:#5a2d2d; color:#f99; "
+                "border:1px solid #dd4444; border-radius:8px; "
+                "font-size:13px; font-weight:bold; }"
+                "QPushButton:hover { background:#6a3a3a; }"
+            )
+
+
 class PickerWindow(QWidget):
-    def __init__(self, ble: BLEWorker, tray_icon=None):
+    def __init__(self, ble, tray_icon=None):
         super().__init__()
         self.ble = ble
         self.tray_icon = tray_icon
-        self.setWindowTitle("LED Color Picker by vad5m_dev")
+        self.setWindowTitle("LED Color Picker by DeepShifr")
         self.setStyleSheet("background-color: #202020;")
         self.resize(520, 800)
-
         self.mode = "wheel"
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
@@ -962,7 +884,12 @@ class PickerWindow(QWidget):
         self.lbl_device.setStyleSheet("color:#aaa; font-size:12px;")
         self.lbl_device.setWordWrap(True)
         self._update_device_label()
-
+        header.addWidget(self.lbl_device, stretch=1)
+        self.conn_label = QLabel("Connecting...")
+        self.conn_label.setStyleSheet(
+            "color: #ffaa00; font-size: 13px; font-weight: bold;"
+        )
+        header.addWidget(self.conn_label)
         self.btn_device = QPushButton()
         self.btn_device.setIcon(icon_gear())
         self.btn_device.setIconSize(QSize(22, 22))
@@ -974,9 +901,9 @@ class PickerWindow(QWidget):
             "QPushButton:hover { background:#383838; }"
         )
         self.btn_device.clicked.connect(self.open_device_dialog)
-
-        header.addWidget(self.lbl_device, stretch=1)
         header.addWidget(self.btn_device)
+        self.btn_power = PowerButton(self)
+        header.addWidget(self.btn_power)
         layout.addLayout(header)
 
         self.wheel = ColorWheel()
@@ -986,22 +913,16 @@ class PickerWindow(QWidget):
         mode_row.setSpacing(6)
         self.btn_mode_wheel = ModeButton(icon_wheel(), "Color wheel")
         self.btn_mode_grid = ModeButton(icon_grid(), "9-color palette")
-        self.btn_mode_mic = ModeButton(icon_mic(), "Microphone")
         self.btn_mode_gradient = ModeButton(icon_gradient(), "Rainbow gradient")
-
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
-        for b in (self.btn_mode_wheel, self.btn_mode_grid,
-                  self.btn_mode_mic, self.btn_mode_gradient):
+        for b in (self.btn_mode_wheel, self.btn_mode_grid, self.btn_mode_gradient):
             self.mode_group.addButton(b)
             mode_row.addWidget(b)
-
         self.btn_mode_wheel.setChecked(True)
         self.btn_mode_wheel.clicked.connect(lambda: self.set_mode("wheel"))
         self.btn_mode_grid.clicked.connect(lambda: self.set_mode("grid"))
-        self.btn_mode_mic.clicked.connect(lambda: self.set_mode("mic"))
         self.btn_mode_gradient.clicked.connect(lambda: self.set_mode("gradient"))
-
         layout.addLayout(mode_row)
 
         self.grid_widget = QWidget()
@@ -1036,27 +957,6 @@ class PickerWindow(QWidget):
         row.addWidget(self.slider, stretch=1)
         layout.addLayout(row)
 
-        btn_row = QHBoxLayout()
-        self.btn_on = QPushButton("Turn On")
-        self.btn_off = QPushButton("Turn Off")
-        for b in (self.btn_on, self.btn_off):
-            b.setStyleSheet(
-                "QPushButton { background:#333; color:#eee; padding:8px; "
-                "border-radius:6px; font-size:14px; }"
-                "QPushButton:hover { background:#444; }"
-                "QPushButton:disabled { background:#222; color:#666; }"
-            )
-        self.btn_on.clicked.connect(self.ble.send_on)
-        self.btn_off.clicked.connect(self.ble.send_off)
-        btn_row.addWidget(self.btn_on)
-        btn_row.addWidget(self.btn_off)
-        layout.addLayout(btn_row)
-
-        self.conn_label = QLabel("Connecting...")
-        self.conn_label.setStyleSheet("color: #ffaa00; font-size: 13px; font-weight: bold;")
-        self.conn_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.conn_label)
-
         self.status = QLabel("")
         self.status.setStyleSheet("color: #888; font-size: 12px;")
         self.status.setWordWrap(True)
@@ -1066,34 +966,18 @@ class PickerWindow(QWidget):
         self._color_timer.setSingleShot(True)
         self._color_timer.setInterval(80)
         self._color_timer.timeout.connect(self._flush_color)
-
         self._bright_timer = QTimer(self)
         self._bright_timer.setSingleShot(True)
         self._bright_timer.setInterval(80)
         self._bright_timer.timeout.connect(self._flush_brightness)
-
         self._pending_rgb = (255, 255, 255)
         self._pending_brightness = 100
-
         self.wheel.colorChanged.connect(self._on_color_changed)
         self.slider.valueChanged.connect(self._on_brightness_changed)
-
         self._gradient_timer = QTimer(self)
         self._gradient_timer.setInterval(60)
         self._gradient_timer.timeout.connect(self._tick_gradient)
         self._gradient_hue = 0.0
-
-        self.mic = MicLevelWorker()
-        self.mic.levelChanged.connect(self._on_mic_level)
-        if MicLevelWorker.available():
-            self.mic.start()
-            print("[MicLevelWorker] Microphone started")
-        else:
-            print(f"[MicLevelWorker] Microphone unavailable:\n{MicLevelWorker.error_message()}")
-
-        self._mic_min_brightness = 5
-        self._mic_max_brightness = 100
-        self._mic_bright_smooth = 0.0
 
         self.ble.status.connect(self.status.setText)
         self.ble.connected.connect(self._on_connection)
@@ -1116,19 +1000,12 @@ class PickerWindow(QWidget):
         dlg = DeviceDialog(self, self.ble)
         dlg.exec()
 
-    def set_mode(self, mode: str):
+    def set_mode(self, mode):
         self.mode = mode
         self.grid_widget.setVisible(mode == "grid")
         self._gradient_timer.stop()
         if mode == "gradient":
             self._gradient_timer.start()
-        elif mode == "mic":
-            if not MicLevelWorker.available():
-                self.status.setText(
-                    f"Microphone unavailable.\n{MicLevelWorker.error_message()}"
-                )
-            else:
-                self.status.setText("Microphone mode active")
 
     def _apply_grid_color(self, r, g, b):
         self.wheel.set_rgb_external(r, g, b)
@@ -1142,28 +1019,11 @@ class PickerWindow(QWidget):
         self.wheel.set_rgb_external(r, g, b)
         self.ble.send_color(r, g, b)
 
-    def _on_mic_level(self, level: float):
-        if self.mode != "mic":
-            return
-        target = self._mic_min_brightness + level * (
-            self._mic_max_brightness - self._mic_min_brightness
-        )
-        if target > self._mic_bright_smooth:
-            self._mic_bright_smooth = 0.5 * self._mic_bright_smooth + 0.5 * target
-        else:
-            self._mic_bright_smooth = 0.8 * self._mic_bright_smooth + 0.2 * target
-        v = int(max(0, min(100, self._mic_bright_smooth)))
-        if v != self.slider.value():
-            self.slider.setValue(v)
-        self.ble.send_brightness(v)
-
     def _on_color_changed(self, r, g, b):
         self._pending_rgb = (r, g, b)
         self._color_timer.start()
 
     def _on_brightness_changed(self, v):
-        if self.mode == "mic":
-            return
         self._pending_brightness = v
         self._bright_timer.start()
 
@@ -1174,15 +1034,18 @@ class PickerWindow(QWidget):
     def _flush_brightness(self):
         self.ble.send_brightness(self._pending_brightness)
 
-    def _on_connection(self, ok: bool):
-        self.btn_on.setEnabled(ok)
-        self.btn_off.setEnabled(ok)
+    def _on_connection(self, ok):
+        self.btn_power.set_connected(ok)
         if ok:
             self.conn_label.setText("Connected")
-            self.conn_label.setStyleSheet("color: #44dd44; font-size: 13px; font-weight: bold;")
+            self.conn_label.setStyleSheet(
+                "color: #44dd44; font-size: 13px; font-weight: bold;"
+            )
         else:
             self.conn_label.setText("Reconnecting...")
-            self.conn_label.setStyleSheet("color: #ffaa00; font-size: 13px; font-weight: bold;")
+            self.conn_label.setStyleSheet(
+                "color: #ffaa00; font-size: 13px; font-weight: bold;"
+            )
 
     def closeEvent(self, event):
         event.ignore()
@@ -1207,64 +1070,8 @@ def make_tray_icon_pixmap():
     return pm
 
 
-def ensure_setup():
-    if os.geteuid() == 0:
-        try:
-            os.makedirs(CONFIG_DIR, exist_ok=True)
-        except Exception:
-            pass
-        return True
-
-    if os.path.isdir(CONFIG_DIR) and os.access(CONFIG_DIR, os.W_OK):
-        return True
-
-    user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
-
-    pw = load_saved_password()
-    if pw and pw != PKEXEC_MARKER:
-        if verify_sudo_password(pw):
-            ok, err = ensure_config_dir(pw)
-            if ok:
-                return True
-            print(f"[Setup] Failed to apply saved password: {err}")
-        else:
-            print("[Setup] Saved password invalid, removing.")
-            try:
-                os.remove(PASS_FILE)
-            except Exception:
-                pass
-            pw = None
-
-    if pkexec_available():
-        cmd = f"mkdir -p '{CONFIG_DIR}'"
-        if user:
-            cmd += f" && chown -R '{user}:{user}' '{CONFIG_DIR}'"
-        ok, err = pkexec_run(cmd)
-        if ok and os.path.isdir(CONFIG_DIR) and os.access(CONFIG_DIR, os.W_OK):
-            save_password(PKEXEC_MARKER)
-            return True
-        print(f"[Setup] pkexec failed: {err}")
-
-    pw = ask_password_dialog()
-    if not pw:
-        print("[Setup] Password not entered. Exiting.")
-        sys.exit(1)
-
-    if not verify_sudo_password(pw):
-        QMessageBox.critical(None, "Error", "Invalid sudo password.")
-        sys.exit(1)
-
-    ok, err = ensure_config_dir(pw)
-    if not ok:
-        QMessageBox.critical(None, "Error", f"Failed to create directory:\n{err}")
-        sys.exit(1)
-
-    save_password(pw)
-    return True
-
-
-if __name__ == "__main__":
-    ascii = """
+def main():
+    ascii_art = """
     ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣶⣶⠀⠀⠀⠀
     ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠀⢸⣄⠀⠀
     ⠀⠀⠀⠀⠀⠀⠀⠀⠀⢰⠛⠀⠀⠹⣧⠀⠀
@@ -1277,24 +1084,15 @@ if __name__ == "__main__":
     ⠀⠀⠀⠈⠉⠉⠉⠉⠉⠀⠀⠘⠻⣦⣤⣈⣁⣀⣠⣾⠋⠀⠀⠀⠀
     ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠉⠉⠉⠉⠀
     """
-    print(ascii)
-
-    if MicLevelWorker.available():
-        print("[Sound] sounddevice + PortAudio OK")
-    else:
-        print(f"[Sound] UNAVAILABLE:\n{MicLevelWorker.error_message()}")
-
-    app = QApplication(sys.argv)
+    print(ascii_art)
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-
-    ensure_setup()
-
     ble = BLEWorker()
     ble.start()
-
     tray = QSystemTrayIcon(QIcon(make_tray_icon_pixmap()), app)
     tray.setToolTip("LED Color Picker")
-
     menu = QMenu()
     act_show = QAction("Open", app)
     act_quit = QAction("Quit", app)
@@ -1302,7 +1100,6 @@ if __name__ == "__main__":
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
-
     window = PickerWindow(ble=ble, tray_icon=tray)
 
     def show_window():
@@ -1318,5 +1115,15 @@ if __name__ == "__main__":
     act_quit.triggered.connect(app.quit)
     tray.activated.connect(on_tray_click)
     tray.show()
-
     sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    if os.environ.get("DEEPSHIFR_FROM_SYSTEMD") == "1":
+        main()
+    else:
+        if not ensure_installed_and_reexec():
+            if is_installed():
+                launch_via_systemd()
+            sys.exit(0)
+        main()
