@@ -1,7 +1,7 @@
 # LED-color-picker
 
-
-<img width="528" height="706" alt="изображение" src="https://github.com/user-attachments/assets/18e7cadb-d2d6-4b19-9577-c3d5c8ac2865" />
+<img width="545" height="725" alt="изображение" src="https://github.com/user-attachments/assets/3b3cadb7-37c9-4e73-8120-15acd5f76ac3" />
+<img width="545" height="725" alt="изображение" src="https://github.com/user-attachments/assets/41e765fd-4ad2-4aa0-85b2-edcb4ed4765c" />
 
 
 
