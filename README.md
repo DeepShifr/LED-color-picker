@@ -1,127 +1,38 @@
-# LED-color-picker
+# LED Color Picker
 
 <img width="545" height="725" alt="изображение" src="https://github.com/user-attachments/assets/3b3cadb7-37c9-4e73-8120-15acd5f76ac3" />
 <img width="545" height="725" alt="изображение" src="https://github.com/user-attachments/assets/41e765fd-4ad2-4aa0-85b2-edcb4ed4765c" />
 
-
-
-# LED Color Picker
-
-This is a simple desktop application written in Python using PyQt6 for controlling a BLE LED strip. The app lets you pick a color with an interactive color wheel, adjust brightness, and control power. It runs in the system tray.
+A lightweight desktop application in Python using PyQt6 for controlling a BLE LED strip. Pick colors with an interactive color wheel, adjust brightness, control power, and switch between color, palette, and rainbow-gradient modes. Runs in the system tray and autostarts via systemd.
 
 ## ✨ Features
 
-- **Color Wheel** — interactive color selection with RGB value display
+- **Color Wheel** — interactive color selection with live RGB value display
 - **Brightness Control** — slider with a gradient visualization from black to the selected color
-- **Power Control** — buttons to turn the strip on and off
-- **Bluetooth Low Energy** — automatic discovery and connection to the device by MAC address
-- **System Tray** — minimizes to tray with notifications, runs in the background
-- **Asynchronous Command Sending** — a separate thread with a queue for the BLE connection
-- **Input Debouncing** — delay timers to reduce the number of commands sent
+- **Power Control** — single smart button (grey when disconnected, green when ON, red when OFF)
+- **Modes** — Color Wheel, 9-color palette, Rainbow gradient
+- **Bluetooth Low Energy** — built-in device scanner with RSSI signal bars and automatic reconnection
+- **Persistent Config** — device MAC/name and installation state stored in a single `config.json`
+- **System Tray** — minimizes to tray, runs in the background
+- **Systemd Autostart** — installs itself into `~/.config/systemd/user/` and runs as a user service
+- **Isolated Environment** — automatically creates a `venv` and installs dependencies on first launch
+- **Asynchronous BLE** — dedicated asyncio thread with a command queue
+- **Input Debouncing** — delay timers to reduce the number of BLE commands sent
 
 ## 📋 Requirements
 
-- **Python 3.8+**
-- **PyQt6**
-- **bleak** (asynchronous BLE library)
+- **Linux** (with systemd user session and graphical session)
+- **Python 3.8+** (with `python3-venv`)
+- **Bluetooth** adapter with BLE support
+- On first run, the app bootstraps a virtual environment and installs:
+  - **PyQt6**
+  - **bleak**
+  - **sounddevice**
+  - **numpy**
 
 ## 🚀 Installation
 
 ### 1. Clone the repository
 ```bash
 git clone https://github.com/vad5m/LED-color-picker.git
-cd led-color-picker
-```
-
-### 2. Install dependencies
-```bash
-pip install PyQt6 bleak sounddevice numpy
-sudo apt install libportaudio2 portaudio19-dev
-```
-
-### 3. Configure the device MAC address
-
-In `main.py`, find the constant:
-```python
-LED_MAC = "BE:27:9D:00:6E:40"
-```
-
-This is the MAC address of your BLE strip. **You need to replace it with your device's address.**
-
-#### 🔍 How to find the MAC address using `bluetoothctl`
-
-1. Launch the utility:
-   ```bash
-   bluetoothctl
-   ```
-
-2. Enable scanning:
-   ```
-   scan on
-   ```
-
-3. Wait for the device list to appear. Find your strip (usually the name contains `LED`, `ELK`, `Triones`, `LEDBlue`, or similar):
-   ```
-   [NEW] Device BE:27:9D:00:6E:40 ELK-BLEDDM
-   [NEW] Device AA:BB:CC:DD:EE:FF SomeOtherDevice
-   ```
-
-4. Copy the MAC address (in the example above — `BE:27:9D:00:6E:40`) and stop scanning:
-   ```
-   scan off
-   exit
-   ```
-
-5. Paste the address into the code:
-   ```python
-   LED_MAC = "BE:27:9D:00:6E:40"  # ← replace with your own
-   ```
-
-> 💡 **Tip:** if the address doesn't show up, make sure the strip is powered on, nearby, and not already connected to another device (e.g., a phone app).
-
-## 🎮 Usage
-
-### Quick Start
-```bash
-python3 main.py
-```
-
-The app starts, searches for the device, and connects automatically.
-
-### Controls
-
-| Action | Description |
-|--------|-------------|
-| **Click on the color wheel** | Select a color (hue) |
-| **Brightness slider** | Adjust brightness (0–100) |
-| **Turn On** | Turn the strip on |
-| **Turn Off** | Turn the strip off |
-| **Tray icon** | Open the window or quit the app |
-
-### What You Can Configure
-- **Color** — hue is selected on the wheel, brightness on the slider
-- **Brightness** — from 0 to 100%
-- **Power** — turn the strip on and off
-
-## 🗂️ Project Structure
-
-```
-led-color-picker/
-├── main.py              # Main application file
-└── README.md
-```
-
-
- <pre>
-⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣤⣄⢘⣒⣀⣀⣀⣀⠀⠀⠀
-⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣽⣿⣛⠛⢛⣿⣿⡿⠟⠂⠀
-⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣀⣀⣀⣀⡀⠀⣤⣾⣿⣿⣿⣿⣿⣿⣿⣷⣿⡆⠀
-⠀⠀⠀⠀⠀⠀⣀⣤⣶⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⠁⠀
-⠀⠀⠀⢀⣴⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀
-⠀⠀⣠⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇⠀⠀⠀⠀⠀⠀
-⠀⠀⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠟⠜⠀⠀⠀⠀⠀⠀⠀
-⠀⠀⠀⢿⣿⣿⣿⣿⠿⠿⣿⣿⡿⢿⣿⣿⠈⣿⣿⣿⡏⣠⡴⠀⠀⠀⠀⠀⠀⠀
-⠀⠀⣠⣿⣿⣿⡿⢁⣴⣶⣄⠀⠀⠉⠉⠉⠀⢻⣿⡿⢰⣿⡇⠀⠀⠀⠀⠀⠀⠀
-⠀⠀⢿⣿⠟⠋⠀⠈⠛⣿⣿⠀⠀⠀⠀⠀⠀⠸⣿⡇⢸⣿⡇⠀⠀⠀⠀⠀⠀⠀
-⠀⠀⢸⣿⠀⠀⠀⠀⠀⠘⠿⠆⠀⠀⠀⠀⠀⠀⣿⡇⠀⠿⠇
-</pre>
+cd LED-color-picker
