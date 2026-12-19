@@ -36,3 +36,4 @@ A lightweight desktop application in Python using PyQt6 for controlling a BLE LE
 ```bash
 git clone https://github.com/vad5m/LED-color-picker.git
 cd LED-color-picker
+python3 main.py
