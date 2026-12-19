@@ -82,7 +82,15 @@ def create_venv_and_install(verbose=True):
             return False, f"Failed to install {pkg}"
 
     try:
-        shutil.copy2(os.path.abspath(__file__), SELF_COPY)
+        src = os.path.realpath(os.path.abspath(__file__))
+        dst = os.path.realpath(os.path.abspath(SELF_COPY))
+        same = False
+        try:
+            same = os.path.samefile(src, dst)
+        except Exception:
+            same = src == dst
+        if not same:
+            shutil.copy2(src, dst)
     except Exception as e:
         return False, f"copy main.py: {e}"
 
@@ -957,11 +965,6 @@ class PickerWindow(QWidget):
         row.addWidget(self.slider, stretch=1)
         layout.addLayout(row)
 
-        self.status = QLabel("")
-        self.status.setStyleSheet("color: #888; font-size: 12px;")
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-
         self._color_timer = QTimer(self)
         self._color_timer.setSingleShot(True)
         self._color_timer.setInterval(80)
@@ -979,7 +982,6 @@ class PickerWindow(QWidget):
         self._gradient_timer.timeout.connect(self._tick_gradient)
         self._gradient_hue = 0.0
 
-        self.ble.status.connect(self.status.setText)
         self.ble.connected.connect(self._on_connection)
         self.ble.deviceChanged.connect(self._on_device_changed)
 
